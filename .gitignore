@@ -1,0 +1,34 @@
+# macOS
+.DS_Store
+
+# Build outputs
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+compile_commands.json
+
+# Compiled binaries and objects
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+
+# Editor folders
+.vscode/
+.idea/
+
+# Python/Jupyter transient files
+.ipynb_checkpoints/
+__pycache__/
+*.py[cod]
+
+# MATLAB generated state
+*.asv
+*.m~
