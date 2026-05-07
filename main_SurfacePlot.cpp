@@ -32,6 +32,15 @@ namespace
         double mssc = 0.0;
     };
 
+    struct DynamicSeaSpectrum
+    {
+        int n = 0;
+        double lengthMeters = 0.0;
+        double windSpeed = 0.0;
+        double windDir = 0.0;
+        cv::Mat h0; // CV_64FC2 base complex spectrum
+    };
+
     cv::Vec3d hsvToRgb(double h, double s, double v)
     {
         h = h - std::floor(h);
@@ -208,6 +217,99 @@ namespace
         return sea;
     }
 
+    DynamicSeaSpectrum createDynamicSeaSpectrum(int n, double lengthMeters, double windSpeed, double windDir, unsigned seed)
+    {
+        DynamicSeaSpectrum spectrum;
+        spectrum.n = n;
+        spectrum.lengthMeters = lengthMeters;
+        spectrum.windSpeed = windSpeed;
+        spectrum.windDir = windDir;
+        spectrum.h0 = cv::Mat(n, n, CV_64FC2, cv::Scalar(0.0, 0.0));
+
+        std::mt19937 rng(seed);
+        std::normal_distribution<double> normal(0.0, 1.0);
+        const double dk = 2.0 * kPi / lengthMeters;
+
+        for (int row = 0; row < n; ++row)
+        {
+            const int kyIndex = (row <= n / 2) ? row : row - n;
+            const double ky = 2.0 * kPi * kyIndex / lengthMeters;
+            for (int col = 0; col < n; ++col)
+            {
+                const int kxIndex = (col <= n / 2) ? col : col - n;
+                const double kx = 2.0 * kPi * kxIndex / lengthMeters;
+                const double p = elfouhailySpectrum2D(kx, ky, windSpeed, windDir);
+                const double amp = n * n * std::sqrt(std::max(0.0, p) * dk * dk / 2.0);
+                spectrum.h0.at<cv::Vec2d>(row, col) = cv::Vec2d(normal(rng) * amp, normal(rng) * amp);
+            }
+        }
+        spectrum.h0.at<cv::Vec2d>(0, 0) = cv::Vec2d(0.0, 0.0);
+
+        return spectrum;
+    }
+
+    SeaSurface seaSurfaceHeightAtTime(const DynamicSeaSpectrum &dynamicSpectrum, double timeSeconds)
+    {
+        const int n = dynamicSpectrum.n;
+        SeaSurface sea;
+        sea.U = dynamicSpectrum.windSpeed;
+        sea.Udir = dynamicSpectrum.windDir;
+        const double dx = dynamicSpectrum.lengthMeters / n;
+        sea.x.resize(n);
+        sea.y.resize(n);
+        for (int i = 0; i < n; ++i)
+        {
+            sea.x[i] = -dynamicSpectrum.lengthMeters / 2.0 + i * dx;
+            sea.y[i] = -dynamicSpectrum.lengthMeters / 2.0 + i * dx;
+        }
+
+        cv::Mat spectrum(n, n, CV_64FC2, cv::Scalar(0.0, 0.0));
+        constexpr double km = 370.0;
+        for (int row = 0; row < n; ++row)
+        {
+            const int kyIndex = (row <= n / 2) ? row : row - n;
+            const double ky = 2.0 * kPi * kyIndex / dynamicSpectrum.lengthMeters;
+            for (int col = 0; col < n; ++col)
+            {
+                const int kxIndex = (col <= n / 2) ? col : col - n;
+                const double kx = 2.0 * kPi * kxIndex / dynamicSpectrum.lengthMeters;
+                const double k = std::hypot(kx, ky);
+                if (k < 1e-8)
+                {
+                    continue;
+                }
+
+                const int mirrorRow = (n - row) % n;
+                const int mirrorCol = (n - col) % n;
+                const cv::Vec2d a = dynamicSpectrum.h0.at<cv::Vec2d>(row, col);
+                const cv::Vec2d b = dynamicSpectrum.h0.at<cv::Vec2d>(mirrorRow, mirrorCol);
+                const double omega = std::sqrt(kGravity * k * (1.0 + (k * k) / (km * km)));
+                const double cs = std::cos(omega * timeSeconds);
+                const double sn = std::sin(omega * timeSeconds);
+
+                const std::complex<double> h0(a[0], a[1]);
+                const std::complex<double> h0MirrorConj(b[0], -b[1]);
+                const std::complex<double> phaseForward(cs, sn);
+                const std::complex<double> phaseBackward(cs, -sn);
+                const std::complex<double> ht = h0 * phaseForward + h0MirrorConj * phaseBackward;
+                spectrum.at<cv::Vec2d>(row, col) = cv::Vec2d(ht.real(), ht.imag());
+            }
+        }
+        spectrum.at<cv::Vec2d>(0, 0) = cv::Vec2d(0.0, 0.0);
+
+        cv::Mat spatialComplex;
+        cv::dft(spectrum, spatialComplex, cv::DFT_INVERSE | cv::DFT_SCALE);
+        std::vector<cv::Mat> channels;
+        cv::split(spatialComplex, channels);
+        sea.z = channels[0].clone();
+
+        cv::Scalar mean;
+        cv::Scalar stddev;
+        cv::meanStdDev(sea.z, mean, stddev);
+        sea.z = sea.z - mean[0];
+        return sea;
+    }
+
     MssResult calculateMss(const cv::Mat &z, double dx, double dy)
     {
         MssResult result;
@@ -260,86 +362,6 @@ namespace
         cv::putText(canvas, "Y (m)", origin - cv::Point(40, height - 15), cv::FONT_HERSHEY_SIMPLEX, 0.55, axis, 1, cv::LINE_AA);
     }
 
-    cv::Mat helperMagTimePlot(const std::vector<double> &magVals, int numPulses, double prf, double rngVal)
-    {
-        const int width = 920;
-        const int height = 560;
-        const int left = 95;
-        const int right = 35;
-        const int top = 70;
-        const int bottom = 85;
-        const cv::Rect plotArea(left, top, width - left - right, height - top - bottom);
-
-        cv::Mat canvas(height, width, CV_8UC3, cv::Scalar(255, 255, 255));
-        if (magVals.empty() || numPulses <= 0 || prf <= 0.0)
-        {
-            cv::putText(canvas, "No magnitude data", cv::Point(310, 280), cv::FONT_HERSHEY_SIMPLEX, 0.8,
-                        cv::Scalar(40, 40, 40), 2, cv::LINE_AA);
-            return canvas;
-        }
-
-        const int n = std::min<int>(static_cast<int>(magVals.size()), numPulses);
-        const double xMin = 1.0 / prf;
-        const double xMax = static_cast<double>(numPulses) / prf;
-        const double yMin = -20.0;
-        const double yMax = 0.0;
-
-        auto toPoint = [&](int idx, double yVal)
-        {
-            const double t = static_cast<double>(idx + 1) / prf;
-            const double xNorm = (xMax > xMin) ? (t - xMin) / (xMax - xMin) : 0.0;
-            const double yClamped = std::clamp(yVal, yMin, yMax);
-            const double yNorm = (yClamped - yMin) / (yMax - yMin);
-            const int px = plotArea.x + cvRound(xNorm * plotArea.width);
-            const int py = plotArea.y + plotArea.height - cvRound(yNorm * plotArea.height);
-            return cv::Point(px, py);
-        };
-
-        const cv::Scalar gridColor(225, 225, 225);
-        const cv::Scalar axisColor(55, 55, 55);
-        for (int i = 0; i <= 5; ++i)
-        {
-            const int x = plotArea.x + cvRound(i * plotArea.width / 5.0);
-            const int y = plotArea.y + cvRound(i * plotArea.height / 5.0);
-            cv::line(canvas, cv::Point(x, plotArea.y), cv::Point(x, plotArea.y + plotArea.height), gridColor, 1, cv::LINE_AA);
-            cv::line(canvas, cv::Point(plotArea.x, y), cv::Point(plotArea.x + plotArea.width, y), gridColor, 1, cv::LINE_AA);
-        }
-        cv::rectangle(canvas, plotArea, axisColor, 1, cv::LINE_AA);
-
-        for (int i = 0; i <= 5; ++i)
-        {
-            const double timeVal = xMin + (xMax - xMin) * i / 5.0;
-            const int x = plotArea.x + cvRound(i * plotArea.width / 5.0);
-            cv::putText(canvas, cv::format("%.3f", timeVal), cv::Point(x - 24, plotArea.y + plotArea.height + 28),
-                        cv::FONT_HERSHEY_SIMPLEX, 0.45, axisColor, 1, cv::LINE_AA);
-
-            const double magVal = yMax - (yMax - yMin) * i / 5.0;
-            const int y = plotArea.y + cvRound(i * plotArea.height / 5.0);
-            cv::putText(canvas, cv::format("%.0f", magVal), cv::Point(45, y + 5),
-                        cv::FONT_HERSHEY_SIMPLEX, 0.45, axisColor, 1, cv::LINE_AA);
-        }
-
-        std::vector<cv::Point> curve;
-        curve.reserve(n);
-        for (int i = 0; i < n; ++i)
-        {
-            curve.push_back(toPoint(i, magVals[i]));
-        }
-        if (curve.size() >= 2)
-        {
-            cv::polylines(canvas, curve, false, cv::Scalar(230, 105, 25), 2, cv::LINE_AA);
-        }
-
-        cv::putText(canvas, cv::format("Magnitude versus Time at Range %.2f (m)", rngVal),
-                    cv::Point(210, 38), cv::FONT_HERSHEY_SIMPLEX, 0.72, cv::Scalar(25, 25, 25), 2, cv::LINE_AA);
-        cv::putText(canvas, "Time (sec)", cv::Point(plotArea.x + plotArea.width / 2 - 50, height - 22),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.58, axisColor, 1, cv::LINE_AA);
-        cv::putText(canvas, "Magnitude (dB)", cv::Point(8, 42),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.58, axisColor, 1, cv::LINE_AA);
-
-        return canvas;
-    }
-
     cv::Mat makeHeightMapImage(const SeaSurface &sea)
     {
         cv::Scalar mean;
@@ -366,6 +388,127 @@ namespace
         const double sx = (-std::sin(az) * x + std::cos(az) * y) * xyScale;
         const double sy = -std::sin(el) * (std::cos(az) * x + std::sin(az) * y) * xyScale - std::cos(el) * z * zScale;
         return center + cv::Point2d(sx, sy);
+    }
+
+    cv::Point2d projectMotionPoint(double x, double y, double z, double xyScale, double zScale, const cv::Point2d &center)
+    {
+        const double az = -45.0 * kPi / 180.0;
+        const double el = 12.0 * kPi / 180.0;
+        const double sx = (-std::sin(az) * x + std::cos(az) * y) * xyScale;
+        const double sy = -std::sin(el) * (std::cos(az) * x + std::sin(az) * y) * xyScale - std::cos(el) * z * zScale;
+        return center + cv::Point2d(sx, sy);
+    }
+
+    cv::Mat makeSeaSurfaceMotionFrame(const SeaSurface &sea, double minZ, double maxZ)
+    {
+        const cv::Mat colors = colorizeElevation(sea.z, minZ, maxZ);
+        const int width = 700;
+        const int height = 300;
+        cv::Mat canvas(height, width, CV_8UC3, cv::Scalar(255, 255, 255));
+
+        const cv::Point2d center(width * 0.50, height * 0.49);
+        const double xyScale = 3.0;
+        const double zScale = 95.0 / std::max(maxZ - minZ, 1.0e-9);
+        const int step = 4;
+
+        std::vector<std::pair<double, std::array<cv::Point, 4>>> quads;
+        std::vector<cv::Scalar> quadColors;
+        for (int r = 0; r < sea.z.rows - step; r += step)
+        {
+            for (int c = 0; c < sea.z.cols - step; c += step)
+            {
+                std::array<cv::Point, 4> poly;
+                const std::array<std::pair<int, int>, 4> corners = {{{r, c}, {r, c + step}, {r + step, c + step}, {r + step, c}}};
+                double depth = 0.0;
+                for (int i = 0; i < 4; ++i)
+                {
+                    const int rr = corners[i].first;
+                    const int cc = corners[i].second;
+                    const double zView = std::clamp(sea.z.at<double>(rr, cc), minZ, maxZ);
+                    const cv::Point2d p = projectMotionPoint(sea.x[cc], sea.y[rr], zView, xyScale, zScale, center);
+                    poly[i] = cv::Point(cvRound(p.x), cvRound(p.y));
+                    depth += sea.x[cc] + sea.y[rr];
+                }
+                quads.push_back({depth, poly});
+                quadColors.push_back(colors.at<cv::Vec3b>(r, c));
+            }
+        }
+
+        std::vector<int> order(quads.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](int a, int b)
+                  { return quads[a].first < quads[b].first; });
+
+        for (int idx : order)
+        {
+            const auto &poly = quads[idx].second;
+            const cv::Point pts[4] = {poly[0], poly[1], poly[2], poly[3]};
+            cv::fillConvexPoly(canvas, pts, 4, quadColors[idx], cv::LINE_AA);
+        }
+
+        cv::putText(canvas, "Sea Surface Motion Plot", cv::Point(210, 24), cv::FONT_HERSHEY_SIMPLEX, 0.62,
+                    cv::Scalar(25, 25, 25), 1, cv::LINE_AA);
+        cv::putText(canvas, "X (m)", cv::Point(465, 236), cv::FONT_HERSHEY_SIMPLEX, 0.42, cv::Scalar(45, 45, 45), 1, cv::LINE_AA);
+        cv::putText(canvas, "Y (m)", cv::Point(140, 226), cv::FONT_HERSHEY_SIMPLEX, 0.42, cv::Scalar(45, 45, 45), 1, cv::LINE_AA);
+        cv::putText(canvas, "Elevations (m)", cv::Point(290, 292), cv::FONT_HERSHEY_SIMPLEX, 0.38, cv::Scalar(45, 45, 45), 1, cv::LINE_AA);
+
+        const cv::Mat lut = seaColorMap(256);
+        const int barX = 125;
+        const int barY = 262;
+        const int barW = 450;
+        const int barH = 12;
+        for (int i = 0; i < barW; ++i)
+        {
+            const int lutIdx = cvRound(255.0 * i / std::max(barW - 1, 1));
+            cv::Scalar color = lut.at<cv::Vec3b>(lutIdx, 0);
+            cv::line(canvas, cv::Point(barX + i, barY), cv::Point(barX + i, barY + barH), color, 1);
+        }
+        cv::rectangle(canvas, cv::Rect(barX, barY, barW, barH), cv::Scalar(45, 45, 45), 1, cv::LINE_AA);
+        cv::putText(canvas, cv::format("%.2f", minZ), cv::Point(barX - 38, barY + 12),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.32, cv::Scalar(45, 45, 45), 1, cv::LINE_AA);
+        cv::putText(canvas, cv::format("%.2f", maxZ), cv::Point(barX + barW + 8, barY + 12),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.32, cv::Scalar(45, 45, 45), 1, cv::LINE_AA);
+
+        return canvas;
+    }
+
+    std::vector<cv::Mat> helperSeaSurfaceMotionPlot(const DynamicSeaSpectrum &dynamicSpectrum,
+                                                    const std::vector<double> &plotTime)
+    {
+        std::vector<cv::Mat> frames;
+        if (plotTime.empty())
+        {
+            return frames;
+        }
+
+        const SeaSurface initialSea = seaSurfaceHeightAtTime(dynamicSpectrum, plotTime.front());
+        cv::Scalar mean;
+        cv::Scalar stddev;
+        cv::meanStdDev(initialSea.z, mean, stddev);
+        const double minZ = -4.0 * stddev[0];
+        const double maxZ = 4.0 * stddev[0];
+
+        frames.reserve(plotTime.size());
+        frames.push_back(makeSeaSurfaceMotionFrame(initialSea, minZ, maxZ));
+        for (size_t i = 1; i < plotTime.size(); ++i)
+        {
+            const SeaSurface seaAtTime = seaSurfaceHeightAtTime(dynamicSpectrum, plotTime[i]);
+            frames.push_back(makeSeaSurfaceMotionFrame(seaAtTime, minZ, maxZ));
+        }
+        return frames;
+    }
+
+    bool saveSeaSurfaceMotionGif(const std::vector<cv::Mat> &frames, const std::string &filename, int frameDurationMs = 100)
+    {
+        if (frames.empty())
+        {
+            return false;
+        }
+
+        cv::Animation animation(0, cv::Scalar(255, 255, 255));
+        animation.frames = frames;
+        animation.durations.assign(frames.size(), frameDurationMs);
+        return cv::imwriteanimation(filename, animation);
     }
 
     cv::Mat makeSurfacePlotImage(const SeaSurface &sea)
@@ -423,7 +566,6 @@ namespace
         }
 
         cv::putText(canvas, "Sea Surface Elevations", cv::Point(390, 42), cv::FONT_HERSHEY_SIMPLEX, 1.0, cv::Scalar(25, 25, 25), 2, cv::LINE_AA);
-        drawAxes(canvas, cv::Point(165, 735), 230, 140);
         cv::putText(canvas, "Elevations (m)", cv::Point(1320, 120), cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(40, 40, 40), 1, cv::LINE_AA);
 
         const cv::Mat lut = seaColorMap(256);
@@ -474,6 +616,15 @@ int main(int argc, char **argv)
     cv::imwrite("sea_surface_plot.png", surfacePlot);
     cv::imwrite("sea_surface_heightmap.png", heightMap);
 
+    std::vector<double> motionPlotTime;
+    for (double t = 0.0; t <= 10.0 + 1.0e-9; t += 0.5)
+    {
+        motionPlotTime.push_back(t);
+    }
+    const DynamicSeaSpectrum dynamicSpectrum = createDynamicSeaSpectrum(N, L, U, Udir, 2021);
+    const std::vector<cv::Mat> motionFrames = helperSeaSurfaceMotionPlot(dynamicSpectrum, motionPlotTime);
+    const bool wroteMotionGif = saveSeaSurfaceMotionGif(motionFrames, "sea_surface_motion.gif");
+
     std::cout << std::fixed << std::setprecision(6);
     std::cout << "PRF: " << prf << " Hz\n";
     std::cout << "Grid: " << N << " x " << N << ", resolution: " << resSurface << " m\n";
@@ -482,11 +633,28 @@ int main(int argc, char **argv)
     std::cout << "Significant wave height estimate: " << sigHgt << " m\n";
     std::cout << "MSS total: " << mss.mss << ", along-x: " << mss.mssa << ", cross-y: " << mss.mssc << "\n";
     std::cout << "Wrote sea_surface_plot.png and sea_surface_heightmap.png\n";
+    std::cout << (wroteMotionGif ? "Wrote sea_surface_motion.gif\n" : "Failed to write sea_surface_motion.gif\n");
     if (showGui)
     {
+        std::cout << "git success!" << std::endl;
+
         std::cout << "Showing images with cv::imshow. Press any key in an image window to exit.\n";
         cv::imshow("Sea Surface Elevations", surfacePlot);
         cv::imshow("Sea Surface Height Map", heightMap);
+        if (!motionFrames.empty())
+        {
+            for (const auto &frame : motionFrames)
+            {
+                cv::imshow("Sea Surface Motion Plot", frame);
+
+                // 100 ms 对应 MATLAB pause(0.1)
+                const int key = cv::waitKey(100);
+                if (key >= 0)
+                {
+                    return 0;
+                }
+            }
+        }
         cv::waitKey(0);
     }
 
